@@ -29,22 +29,24 @@ interface FormState {
   maintenance: string;
   options: string[];
   description: string;
-  imageUrls: string;
   nickname: string;
 }
 
 const INITIAL: FormState = {
   title: '', manufacturer: '', model: '', price: '', year: '',
   mileage: '', displacement: '', color: '', category: '', location: '',
-  accident: 'false', maintenance: '없음', options: [], description: '', imageUrls: '', nickname: '',
+  accident: 'false', maintenance: '없음', options: [], description: '', nickname: '',
 };
 
 export default function SellPage() {
   const router = useRouter();
   const [form, setForm] = useState<FormState>(INITIAL);
+  const [imageFiles, setImageFiles] = useState<File[]>([]);
+  const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const descRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   function set(key: keyof FormState, value: string | string[]) {
     setForm((f) => ({ ...f, [key]: value }));
@@ -57,11 +59,43 @@ export default function SellPage() {
     }));
   }
 
+  function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    if (!files.length) return;
+
+    const combined = [...imageFiles, ...files].slice(0, 5);
+    setImageFiles(combined);
+
+    const previews = combined.map((f) => URL.createObjectURL(f));
+    setImagePreviews(previews);
+  }
+
+  function removeImage(index: number) {
+    const nextFiles = imageFiles.filter((_, i) => i !== index);
+    const nextPreviews = imagePreviews.filter((_, i) => i !== index);
+    setImageFiles(nextFiles);
+    setImagePreviews(nextPreviews);
+  }
+
+  async function uploadImages(): Promise<string[]> {
+    const urls: string[] = [];
+    for (const file of imageFiles) {
+      const ext = file.name.split('.').pop();
+      const path = `${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`;
+      const { error: upErr } = await supabase.storage
+        .from('bike-images')
+        .upload(path, file, { cacheControl: '3600', upsert: false });
+      if (upErr) throw new Error(`이미지 업로드 실패: ${upErr.message}`);
+      const { data } = supabase.storage.from('bike-images').getPublicUrl(path);
+      urls.push(data.publicUrl);
+    }
+    return urls;
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
 
-    // 필수 검증
     if (!form.manufacturer) return setError('제조사를 선택해주세요.');
     if (!form.model.trim()) return setError('모델명을 입력해주세요.');
     if (!form.price) return setError('가격을 입력해주세요.');
@@ -71,20 +105,21 @@ export default function SellPage() {
 
     setSubmitting(true);
 
-    // 이미지 파싱 (줄바꿈 또는 쉼표로 구분)
-    const images = form.imageUrls
-      .split(/[\n,]/)
-      .map((u) => u.trim())
-      .filter(Boolean);
+    let images: string[] = [];
+    try {
+      images = await uploadImages();
+    } catch (err) {
+      setSubmitting(false);
+      setError(err instanceof Error ? err.message : '이미지 업로드 중 오류가 발생했습니다.');
+      return;
+    }
 
     const autoTitle = form.title.trim() || `${form.manufacturer} ${form.model} ${form.year}년식`;
 
-    // 실제 존재하는 컬럼만 INSERT
-    // (color, model, inspection, accident, maintenance, options, seller, views, likes_count 컬럼 없음)
     const { error: dbError } = await supabase.from('listings').insert({
       title:        autoTitle,
       price:        parseInt(form.price.replace(/,/g, ''), 10),
-      images:       images.length ? images : [],
+      images:       images,
       year:         parseInt(form.year, 10),
       mileage:      parseInt(form.mileage.replace(/,/g, '') || '0', 10),
       displacement: parseInt(form.displacement.replace(/,/g, '') || '0', 10),
@@ -97,9 +132,7 @@ export default function SellPage() {
 
     setSubmitting(false);
     if (dbError) {
-      // 실제 에러 내용 상세 출력
       console.error('[Supabase INSERT error]', JSON.stringify(dbError, null, 2));
-      console.error('code:', dbError.code, '| message:', dbError.message);
       setError(`오류: ${dbError.message || '알 수 없는 에러'} (code: ${dbError.code})`);
     } else {
       router.push('/');
@@ -132,18 +165,58 @@ export default function SellPage() {
       <form id="sell-form" onSubmit={handleSubmit} className="space-y-3 p-4">
         {/* 이미지 섹션 */}
         <section className="bg-white rounded-xl p-4" style={{ boxShadow: '0 2px 8px rgba(0,0,0,0.06)' }}>
-          <h2 className="text-sm font-bold mb-3" style={{ color: '#2c3e50' }}>사진</h2>
-          <label className="block text-xs text-gray-500 mb-1">이미지 URL (줄바꿈 또는 쉼표로 여러 장 입력)</label>
-          <textarea
-            value={form.imageUrls}
-            onChange={(e) => set('imageUrls', e.target.value)}
-            placeholder={'https://example.com/bike1.jpg\nhttps://example.com/bike2.jpg'}
-            rows={3}
-            className="w-full text-sm rounded-lg border p-3 resize-none focus:outline-none"
-            style={{ borderColor: '#ecf0f1', lineHeight: 1.6 }}
-            onFocus={(e) => (e.currentTarget.style.borderColor = '#3498db')}
-            onBlur={(e) => (e.currentTarget.style.borderColor = '#ecf0f1')}
+          <h2 className="text-sm font-bold mb-3" style={{ color: '#2c3e50' }}>사진 (최대 5장)</h2>
+
+          {/* 미리보기 */}
+          {imagePreviews.length > 0 && (
+            <div className="flex gap-2 flex-wrap mb-3">
+              {imagePreviews.map((src, i) => (
+                <div key={i} className="relative" style={{ width: 80, height: 80 }}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={src}
+                    alt={`미리보기 ${i + 1}`}
+                    className="w-full h-full object-cover rounded-lg"
+                    style={{ border: '2px solid #ecf0f1' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeImage(i)}
+                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center text-white text-xs font-bold"
+                    style={{ background: '#e74c3c', lineHeight: 1 }}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 업로드 버튼 */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={handleFileChange}
           />
+          {imagePreviews.length < 5 && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-2 px-4 py-3 rounded-lg border-2 border-dashed w-full justify-center text-sm font-medium transition-colors"
+              style={{ borderColor: '#3498db', color: '#3498db', background: '#f0f8ff' }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <polyline points="21,15 16,10 5,21" />
+              </svg>
+              사진 선택하기 {imagePreviews.length > 0 && `(${imagePreviews.length}/5)`}
+            </button>
+          )}
+          <p className="mt-2 text-xs" style={{ color: '#aaa' }}>JPG, PNG, WEBP 등 이미지 파일을 선택하세요.</p>
         </section>
 
         {/* 기본 정보 */}
